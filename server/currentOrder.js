@@ -583,8 +583,8 @@ export function currentOrdersRouter({ broadcastToAdmins }) {
 
             const where = ["co.company_id=?"];
             const params = [companyId];
-            // История отдаётся по номеру заказа за день, остальные вкладки —
-            // по времени создания, как было
+            // История — по номеру за день; предзаказы — по дате/времени выдачи
+            // (ближайшие сверху); остальные вкладки — по времени создания.
             let orderBy = "co.created_at DESC, co.order_id DESC";
 
             if (tab === "active") {
@@ -593,6 +593,9 @@ export function currentOrdersRouter({ broadcastToAdmins }) {
             } else if (tab === "preorders") {
                 where.push("co.order_type='preorder'");
                 where.push("co.status NOT IN ('completed','cancelled')");
+                // IS NULL первым: в MySQL ASC NULLs идут в начало, нам они нужны в конце
+                orderBy =
+                    "(co.scheduled_at IS NULL) ASC, co.scheduled_at ASC, co.created_at ASC, co.order_id ASC";
             } else if (tab === "completed") {
                 // только заказы, завершённые СЕГОДНЯ (UTC-день, как order_seq_date)
                 const { start, end } = todayUtcRange();
