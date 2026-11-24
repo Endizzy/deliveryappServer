@@ -190,6 +190,25 @@ export function authMiddleware(req, res, next) {
     }
 }
 
+/**
+ * Разобрать Authorization даже если JWT уже истёк.
+ * Подпись всё равно проверяется — подделать чужой unitId нельзя.
+ * Нужно только для logout/unregister push: иначе просроченный JWT
+ * не даёт снять токен устройства, и пуши продолжают приходить на логин.
+ */
+export function getUserAllowExpired(authHeader) {
+    if (!authHeader || typeof authHeader !== "string") return null;
+    const token = authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7)
+        : authHeader.split(" ")[1];
+    if (!token) return null;
+    try {
+        return jwt.verify(token, JWT_SECRET, { ignoreExpiration: true });
+    } catch {
+        return null;
+    }
+}
+
 export function roleMiddleware(roles = []) {
     return (req, res, next) => {
         if (!req.user) {

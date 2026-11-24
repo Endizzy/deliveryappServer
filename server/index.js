@@ -15,6 +15,7 @@ import {
     login,
     courierlogin,
     authMiddleware,
+    getUserAllowExpired,
     setup2FA,
     verifySetup2FA,
     disable2FA,
@@ -42,6 +43,7 @@ import { getInvoiceSettings, saveInvoiceSettings } from "./invoiceSettings.js";
 import {
     savePushToken,
     deletePushTokensByUnit,
+    deletePushTokensByValue,
     sendOrderPush,
 } from "./services/pushService.js";
 import {
@@ -270,8 +272,19 @@ app.post("/api/push/register-token", authMiddleware, async (req, res) => {
             console.warn(`[push] register-token unauthorized: unit=${unitId} company=${companyId}`);
             return res.status(401).json({ ok: false, error: "unauthorized" });
         }
-        await savePushToken({ unitId, companyId, token, platform, sound, channelId });
-        console.log(`[push] token saved for unit=${unitId} company=${companyId} sound=${sound || 'default'} channelId=${channelId || 'ordv3_default'}`);
+        // Срок push = срок JWT (exp). После expiry sendOrderPush этот токен не возьмёт,
+        // даже если курьер завтра не откроет приложение и unregister не вызовется.
+        const expSec = req.user?.exp;
+        const expiresAt =
+            typeof expSec === "number" && Number.isFinite(expSec)
+                ? new Date(expSec * 1000)
+                : new Date(Date.now() + 14 * 60 * 60 * 1000);
+        await savePushToken({ unitId, companyId, token, platform, sound, channelId, expiresAt });
+        console.log(
+            `[push] token saved for unit=${unitId} company=${companyId} ` +
+            `sound=${sound || 'default'} channelId=${channelId || 'ordv3_default'} ` +
+            `expires_at=${expiresAt.toISOString()}`
+        );
         res.json({ ok: true });
     } catch (e) {
         console.error("[push] register-token error:", e);
@@ -279,9 +292,33 @@ app.post("/api/push/register-token", authMiddleware, async (req, res) => {
     }
 });
 
-app.post("/api/push/unregister-token", authMiddleware, async (req, res) => {
+// Снятие push-токена при выходе / истечении сессии.
+// НЕ через authMiddleware: просроченный JWT раньше давал 401, токен оставался
+// в БД, и курьер на экране логина продолжал получать пуши о заказах.
+// Здесь принимаем:
+//   1) JWT с ignoreExpiration → чистим все токены unit_id;
+//   2) body.token (Expo push token) → чистим конкретное устройство.
+// Ответ всегда ok (идемпотентно), чтобы logout на клиенте не ломался.
+app.post("/api/push/unregister-token", async (req, res) => {
     try {
-        await deletePushTokensByUnit(req.user?.userId);
+        const user = getUserAllowExpired(req.headers.authorization);
+        const unitId = user?.userId ?? null;
+        const expoToken =
+            typeof req.body?.token === "string" && req.body.token.trim()
+                ? req.body.token.trim()
+                : null;
+
+        if (unitId != null) {
+            await deletePushTokensByUnit(unitId);
+            console.log(`[push] unregister-token by unit=${unitId}`);
+        }
+        if (expoToken) {
+            await deletePushTokensByValue([expoToken]);
+            console.log(`[push] unregister-token by expo token=${expoToken.slice(0, 24)}...`);
+        }
+        if (unitId == null && !expoToken) {
+            console.warn("[push] unregister-token: нет unitId и нет expo token — нечего удалять");
+        }
         res.json({ ok: true });
     } catch (e) {
         console.error("unregister-token", e);

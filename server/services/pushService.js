@@ -2,11 +2,13 @@
 import pool from "../db.js";
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
+// Должен совпадать с jwt.sign expiresIn курьера («14h») — fallback для старых строк без expires_at
+const SESSION_TTL_HOURS = 14;
 
-let soundColumnsReady = false;
+let pushColumnsReady = false;
 
-async function ensureSoundColumns() {
-    if (soundColumnsReady) return;
+async function ensurePushColumns() {
+    if (pushColumnsReady) return;
     try {
         await pool.query(
             `ALTER TABLE courier_push_tokens ADD COLUMN sound VARCHAR(64) NULL`
@@ -21,21 +23,51 @@ async function ensureSoundColumns() {
     } catch (e) {
         // duplicate column — ок
     }
-    soundColumnsReady = true;
+    // Срок жизни push = срок JWT. После expiry пуши не шлём, даже если
+    // курьер не открыл приложение и unregister не вызывался.
+    try {
+        await pool.query(
+            `ALTER TABLE courier_push_tokens ADD COLUMN expires_at DATETIME NULL`
+        );
+    } catch (e) {
+        // duplicate column — ок
+    }
+    pushColumnsReady = true;
+}
+
+function toMysqlDateTime(date) {
+    if (!(date instanceof Date) || Number.isNaN(date.getTime())) return null;
+    return date.toISOString().slice(0, 19).replace("T", " ");
 }
 
 // ── Сохранить/обновить токен курьера (upsert по token) ──────────────────────
-export async function savePushToken({ unitId, companyId, token, platform, sound, channelId }) {
-    await ensureSoundColumns();
+export async function savePushToken({
+    unitId,
+    companyId,
+    token,
+    platform,
+    sound,
+    channelId,
+    expiresAt = null,
+}) {
+    await ensurePushColumns();
+    const expiresAtSql = toMysqlDateTime(
+        expiresAt instanceof Date
+            ? expiresAt
+            : expiresAt
+              ? new Date(expiresAt)
+              : null
+    );
     await pool.query(
-        `INSERT INTO courier_push_tokens (unit_id, company_id, token, platform, sound, channel_id)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO courier_push_tokens (unit_id, company_id, token, platform, sound, channel_id, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
             unit_id = VALUES(unit_id),
             company_id = VALUES(company_id),
             platform = VALUES(platform),
             sound = VALUES(sound),
             channel_id = VALUES(channel_id),
+            expires_at = VALUES(expires_at),
             updated_at = CURRENT_TIMESTAMP`,
         [
             unitId,
@@ -44,6 +76,7 @@ export async function savePushToken({ unitId, companyId, token, platform, sound,
             platform || null,
             sound || "default",
             channelId || "ordv3_default",
+            expiresAtSql,
         ]
     );
 }
@@ -60,9 +93,20 @@ export async function deletePushTokensByUnit(unitId) {
 }
 
 async function getCompanyCourierTokens(companyId, excludeUnitId, onlyUnitId) {
-    await ensureSoundColumns();
+    await ensurePushColumns();
     const params = [companyId];
-    let sql = `SELECT token, sound, channel_id FROM courier_push_tokens WHERE company_id = ?`;
+    // Только «живые» сессии:
+    //  • expires_at из JWT exp — основной путь;
+    //  • старые строки без expires_at — не старше SESSION_TTL_HOURS с updated_at,
+    //    чтобы вчерашние устройства не получали пуши вечно.
+    let sql = `
+        SELECT token, sound, channel_id FROM courier_push_tokens
+        WHERE company_id = ?
+          AND (
+            (expires_at IS NOT NULL AND expires_at > UTC_TIMESTAMP())
+            OR
+            (expires_at IS NULL AND updated_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL ${SESSION_TTL_HOURS} HOUR))
+          )`;
     // Адресная отправка: заказ, назначенный конкретному курьеру, остальным
     // не нужен — они его всё равно не могут взять.
     if (onlyUnitId != null) {
@@ -116,7 +160,7 @@ export async function sendOrderPush(companyId, order, opts = {}) {
         console.log(
             `[push] sendOrderPush company=${companyId} order=${order?.id ?? '?'} ` +
             `${onlyUnitId != null ? `→ курьеру ${onlyUnitId}` : '→ всем курьерам'}: ` +
-            `${allRows.length} rows, ${rows.length} valid tokens`
+            `${allRows.length} rows (active session), ${rows.length} valid tokens`
         );
         if (rows.length === 0) return;
 
