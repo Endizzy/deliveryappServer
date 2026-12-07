@@ -182,14 +182,16 @@ export default function createCustomersRouter() {
                     : null;
 
             const [rows] = await pool.query(
-                `SELECT order_id, order_no, order_seq, status, order_type,
-                        items_json, delivery_fee,
-                        amount_subtotal, amount_discount, amount_total,
-                        payment_method, manual_discount_percent,
-                        created_at, scheduled_at, completed_at
-                   FROM current_orders
-                  WHERE company_id=? AND customer_phone=?
-                  ORDER BY created_at DESC, order_id DESC
+                `SELECT co.order_id, co.order_no, co.order_seq, co.status, co.order_type,
+                        co.items_json, co.delivery_fee,
+                        co.amount_subtotal, co.amount_discount, co.amount_total,
+                        co.payment_method, co.manual_discount_percent,
+                        co.created_at, co.scheduled_at, co.completed_at,
+                        co.courier_unit_id, cu.nickname AS courier_nickname
+                   FROM current_orders co
+                   LEFT JOIN users cu ON cu.user_id = co.courier_unit_id
+                  WHERE co.company_id=? AND co.customer_phone=?
+                  ORDER BY co.created_at DESC, co.order_id DESC
                   ${limit ? "LIMIT ?" : ""}`,
                 limit ? [companyId, phone, limit] : [companyId, phone]
             );
@@ -230,6 +232,8 @@ export default function createCustomersRouter() {
                 // этого поля форма не смогла бы предупредить диспетчера, что
                 // прошлая сумма была ниже обычной.
                 manualDiscountPercent: Number(r.manual_discount_percent) || 0,
+                courierId: r.courier_unit_id ?? null,
+                courierName: r.courier_nickname || "",
                 createdAt: r.created_at,
                 scheduledAt: r.scheduled_at,
                 completedAt: r.completed_at,
