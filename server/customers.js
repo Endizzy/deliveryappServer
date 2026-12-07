@@ -18,6 +18,20 @@ export function normalizePhone(phone) {
     return raw.replace(/\s/g, "");
 }
 
+// Ключ адреса для dedup / hide: trim + lower (как в GET /addresses)
+function normalizeAddressPart(v) {
+    return (v == null ? "" : String(v).trim()).toLowerCase();
+}
+
+function addressHideKey({ street, house, building, apart }) {
+    return [
+        normalizeAddressPart(street),
+        normalizeAddressPart(house),
+        normalizeAddressPart(building),
+        normalizeAddressPart(apart),
+    ].join("|");
+}
+
 // ── Ленивая миграция таблиц ──────────────────────────────────────────────────
 let _tablesReady = false;
 export async function ensureCustomerTables() {
@@ -43,6 +57,20 @@ export async function ensureCustomerTables() {
             status           VARCHAR(16)  NOT NULL DEFAULT 'stubbed',
             created_at       DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
             KEY idx_company (company_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    // Скрытые адреса: не трогают current_orders, только фильтр в GET /addresses
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS customer_hidden_addresses (
+            company_id       BIGINT        NOT NULL,
+            customer_phone   VARCHAR(32)   NOT NULL,
+            street           VARCHAR(255)  NOT NULL DEFAULT '',
+            house            VARCHAR(50)   NOT NULL DEFAULT '',
+            building         VARCHAR(50)   NOT NULL DEFAULT '',
+            apart            VARCHAR(50)   NOT NULL DEFAULT '',
+            created_at       DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (company_id, customer_phone, street, house, building, apart),
+            KEY idx_hidden_phone (company_id, customer_phone)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
     _tablesReady = true;
@@ -249,12 +277,14 @@ export default function createCustomersRouter() {
     // ── GET /api/customers/:phone/addresses ──────────────────────────────────
     // Уникальные адреса доставки клиента (последние использованные первыми).
     // Нужны форме создания заказа: клиент бывает на нескольких адресах, и
-    // диспетчер выбирает нужный одним кликом. Только чтение, ничего не меняет.
+    // диспетчер выбирает нужный одним кликом. Скрытые (customer_hidden_addresses)
+    // не отдаём; сами заказы / address_* не меняем.
     router.get("/:phone/addresses", async (req, res) => {
         try {
             const ctx = await resolveCompanyContext(req, res);
             if (!ctx) return;
             const { companyId } = ctx;
+            await ensureCustomerTables();
             const phone = normalizePhone(req.params.phone);
             if (!phone) return res.status(400).json({ ok: false, error: "phone required" });
 
@@ -288,9 +318,7 @@ export default function createCustomersRouter() {
                     code: clean(r.address_code),
                 };
                 // Один и тот же адрес в разном регистре — это один адрес
-                const key = [a.street, a.house, a.building, a.apart]
-                    .map((x) => x.toLowerCase())
-                    .join("|");
+                const key = addressHideKey(a);
                 // Сохранённая точка этого адреса (из прежнего заказа): форма подставит её без запроса в геокодер
                 const lat = r.address_lat != null ? Number(r.address_lat) : NaN;
                 const lng = r.address_lng != null ? Number(r.address_lng) : NaN;
@@ -315,9 +343,58 @@ export default function createCustomersRouter() {
                 }
             }
 
-            res.json({ ok: true, items: Array.from(byKey.values()).slice(0, limit) });
+            const [hiddenRows] = await pool.query(
+                `SELECT street, house, building, apart
+                   FROM customer_hidden_addresses
+                  WHERE company_id=? AND customer_phone=?`,
+                [companyId, phone]
+            );
+            const hiddenKeys = new Set(
+                hiddenRows.map((h) => addressHideKey(h))
+            );
+            const items = Array.from(byKey.entries())
+                .filter(([key]) => !hiddenKeys.has(key))
+                .map(([, v]) => v)
+                .slice(0, limit);
+
+            res.json({ ok: true, items });
         } catch (e) {
             console.error("customer addresses error:", e);
+            res.status(500).json({ ok: false, error: "Ошибка сервера" });
+        }
+    });
+
+    // ── POST /api/customers/:phone/addresses/hide ────────────────────────────
+    // body: { street, house, building, apart } — скрыть адрес из подсказок формы.
+    // current_orders не меняется; повторный hide идемпотентен (INSERT IGNORE).
+    router.post("/:phone/addresses/hide", async (req, res) => {
+        try {
+            const ctx = await resolveCompanyContext(req, res);
+            if (!ctx) return;
+            const { companyId } = ctx;
+            await ensureCustomerTables();
+
+            const phone = normalizePhone(req.params.phone);
+            if (!phone) return res.status(400).json({ ok: false, error: "phone required" });
+
+            const street = normalizeAddressPart(req.body?.street);
+            const house = normalizeAddressPart(req.body?.house);
+            const building = normalizeAddressPart(req.body?.building);
+            const apart = normalizeAddressPart(req.body?.apart);
+            if (!street) {
+                return res.status(400).json({ ok: false, error: "street required" });
+            }
+
+            await pool.query(
+                `INSERT IGNORE INTO customer_hidden_addresses
+                    (company_id, customer_phone, street, house, building, apart)
+                 VALUES (?, ?, ?, ?, ?, ?)`,
+                [companyId, phone, street, house, building, apart]
+            );
+
+            res.json({ ok: true });
+        } catch (e) {
+            console.error("hide customer address error:", e);
             res.status(500).json({ ok: false, error: "Ошибка сервера" });
         }
     });
